@@ -119,7 +119,9 @@ Both commands must print the same serial number. This check works in every Web C
 
 ## Automatic renewal with acme.sh
 
-`contrib/acme.sh/epson-deploy.sh` is a deploy hook that uploads the certificate after every renewal, waits for the device to restart its network service, and compares the serial number the device presents with the one in the certificate file. On success it writes one line to a log; on failure it exits with code 1 and, if configured, sends one mail.
+`contrib/acme.sh/epson-deploy.sh` is a deploy hook that uploads the certificate after every renewal, waits for the device to restart its network service, and compares the serial number the device presents with the one in the certificate file. On success it writes one line to a log; on failure it prints the reason, exits with code 1 and, if configured, sends one mail.
+
+The hook waits until the device answers before it uploads, and tries a failed upload a second time, because the device is unreachable for a while each time it restarts its network service. If the device already presents the certificate, nothing is uploaded (set `EPSON_FORCE_UPLOAD=1` to upload anyway).
 
 1. Give the device a DNS name that points at the device itself, for example `printer.example.com`, and issue a certificate for it with a DNS challenge. An RSA key is the safe choice:
 

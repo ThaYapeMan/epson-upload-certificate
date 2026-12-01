@@ -8,8 +8,14 @@
 # rely on that message. It compares the serial number of the certificate file
 # with the serial number the device presents after its network restart.
 #
-# Result: on success one line in the log and nothing else; on failure one mail
-# (if EPSON_MAILTO is set) and exit code 1.
+# The device is briefly unreachable while it restarts its network service, for
+# example right after an earlier upload. The hook therefore waits until the
+# device answers before it uploads, and tries the upload a second time if the
+# first attempt fails. It never tries more than twice, so that a wrong password
+# cannot lock the device.
+#
+# Result: on success one line in the log and nothing else; on failure the
+# reason on stderr, one mail (if EPSON_MAILTO is set) and exit code 1.
 #
 # Settings are read from an environment file, see epson-cert.env.example.
 # Register with acme.sh once:
@@ -34,11 +40,14 @@ MAILTO="${EPSON_MAILTO:-}"
 MAILDOMAIN=$(hostname -d 2>/dev/null)
 MAILFROM="${EPSON_MAILFROM:-epson-cert@${MAILDOMAIN:-localhost}}"
 EXTRA_ARGS="${EPSON_UPLOAD_ARGS:-}"
+FORCE_UPLOAD="${EPSON_FORCE_UPLOAD:-0}"
+POLL_SECONDS=10
 
 report_failure() {
   # $1 = one-line summary, $2 = details
   echo "$(date '+%F %T') ERROR: $1" >> "$LOG"
   echo "ERROR: $1" >&2
+  echo "Details: $2" >&2
   if [ -n "$MAILTO" ] && [ -x /usr/sbin/sendmail ]; then
     printf 'From: Epson certificate <%s>\nTo: %s\nSubject: [Error] Certificate not loaded into Epson device %s\n\n%s\n\nDetails:\n%s\n\nRetry by hand: %s\n' \
       "$MAILFROM" "$MAILTO" "$HOST" "$1" "$2" "$0" | /usr/sbin/sendmail -f "$MAILFROM" -t
@@ -51,21 +60,56 @@ presented_serial() {
     | openssl x509 -noout -serial 2>/dev/null
 }
 
+# Waits until the device answers on port 443. Sets HAVE to the serial number it
+# presents. Returns 1 if the device did not answer within WAIT_SECONDS.
+wait_for_device() {
+  local elapsed=0
+  while :; do
+    HAVE=$(presented_serial)
+    [ -n "$HAVE" ] && return 0
+    [ "$elapsed" -ge "$WAIT_SECONDS" ] && return 1
+    sleep "$POLL_SECONDS"
+    elapsed=$((elapsed + POLL_SECONDS))
+  done
+}
+
+upload() {
+  # shellcheck disable=SC2086
+  OUT=$(python3 "$UPLOAD_SCRIPT" --url "https://$HOST" \
+    --cert "$CERT_DIR/fullchain.cer" --key "$CERT_DIR/$HOST.key" $EXTRA_ARGS 2>&1)
+}
+
 WANT=$(openssl x509 -in "$CERT_DIR/$HOST.cer" -noout -serial 2>/dev/null)
 [ -n "$WANT" ] || report_failure "Certificate file not readable." "$CERT_DIR/$HOST.cer"
 
-# shellcheck disable=SC2086
-OUT=$(python3 "$UPLOAD_SCRIPT" --url "https://$HOST" \
-  --cert "$CERT_DIR/fullchain.cer" --key "$CERT_DIR/$HOST.key" $EXTRA_ARGS 2>&1) \
-  || report_failure "The upload script reported an error." "$OUT"
+HAVE=""
+wait_for_device \
+  || report_failure "The device does not answer on port 443." "waited $WAIT_SECONDS seconds for $HOST"
+
+if [ "$HAVE" = "$WANT" ] && [ "$FORCE_UPLOAD" != "1" ]; then
+  echo "$(date '+%F %T') OK: $HOST already presents $WANT, nothing uploaded" >> "$LOG"
+  echo "Epson device already presents this certificate ($WANT); nothing uploaded."
+  exit 0
+fi
+
+OUT=""
+if ! upload; then
+  FIRST_ERROR=$OUT
+  echo "$(date '+%F %T') WARNING: first upload attempt failed, trying once more" >> "$LOG"
+  sleep "$POLL_SECONDS"
+  wait_for_device \
+    || report_failure "The device stopped answering after a failed upload." "$FIRST_ERROR"
+  if [ "$HAVE" != "$WANT" ]; then
+    upload || report_failure "The upload script reported an error (two attempts)." "$OUT"
+  fi
+fi
 
 # The device restarts its network service after the upload. Poll until it
 # presents the new certificate.
-HAVE=""
 ELAPSED=0
 while [ "$ELAPSED" -lt "$WAIT_SECONDS" ]; do
-  sleep 10
-  ELAPSED=$((ELAPSED + 10))
+  sleep "$POLL_SECONDS"
+  ELAPSED=$((ELAPSED + POLL_SECONDS))
   HAVE=$(presented_serial)
   if [ "$HAVE" = "$WANT" ]; then
     echo "$(date '+%F %T') OK: $HOST presents $WANT" >> "$LOG"
