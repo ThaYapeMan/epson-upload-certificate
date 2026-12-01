@@ -33,6 +33,23 @@ class EpsonError(Exception):
     """Raised when printer returns unexpected response."""
 
 
+def check_success_message(r: requests.Response, markers: tuple, url: str) -> None:
+    """Look for the device's confirmation text in a response.
+
+    The confirmation is only recognisable when Web Config runs in English.
+    A device set to another language answers in that language, so a missing
+    message is reported as a note, not treated as a failure. Verify the result
+    by checking which certificate the device presents afterwards.
+    """
+    if not any(marker in r.text for marker in markers):
+        print(
+            f'Note: no English confirmation message found in the response at {url}. '
+            'This is normal when Web Config is not set to English; '
+            'check the certificate the device presents to confirm the upload.',
+            file=sys.stderr,
+        )
+
+
 def authenticate(
     s: requests.Session, url: str, timeout: float, username: str, password: str
 ) -> None:
@@ -42,6 +59,9 @@ def authenticate(
     r = s.post(
         set_url,
         data={
+            # Hidden field of the login form. Newer Web Config versions
+            # (seen on the WF-C5890 Series) answer 404 without it.
+            'SEL_SESSIONTYPE': 'ADMIN',
             'INPUTT_USERNAME': username,
             'access': 'https',
             'INPUTT_PASSWORD': password,
@@ -164,8 +184,7 @@ def upload_cert(
     r = s.post(upload_url, files=files, data=post_data, timeout=timeout)
     r.raise_for_status()
 
-    if 'Shutting down' not in r.text and 'Setup complete' not in r.text:
-        raise EpsonError(f'Missing success message in response at {upload_url}')
+    check_success_message(r, ('Shutting down', 'Setup complete'), upload_url)
 
 
 def wait_for_reauthentication(
@@ -216,8 +235,7 @@ def set_ca_cert_type(
     r = s.post(set_url, data=post_data, timeout=timeout)
     r.raise_for_status()
 
-    if 'Shutting down' not in r.text:
-        raise EpsonError(f'Missing success message in response at {set_url}')
+    check_success_message(r, ('Shutting down',), set_url)
 
 
 def validate_file(path: str) -> str:
@@ -255,19 +273,21 @@ def main() -> None:
         default=30,
         help='Request timeout in seconds (default: 30)',
     )
+    parser.add_argument(
+        '--insecure',
+        action='store_true',
+        help='Never verify the TLS certificate of the device, also when a '
+        'CA-signed certificate is active (for a device that presents an '
+        'incomplete chain)',
+    )
 
     args = parser.parse_args()
 
     # Get credentials from environment variables
-    username = os.environ.get('EPSON_CERT_UPLOAD_USERNAME')
+    # The administrator name may be empty: some devices have no administrator
+    # name set and are logged in to with the password alone.
+    username = os.environ.get('EPSON_CERT_UPLOAD_USERNAME', '')
     password = os.environ.get('EPSON_CERT_UPLOAD_PASSWORD')
-
-    if not username:
-        print(
-            'Error: EPSON_CERT_UPLOAD_USERNAME environment variable not set',
-            file=sys.stderr,
-        )
-        sys.exit(1)
 
     if not password:
         print(
@@ -296,7 +316,7 @@ def main() -> None:
 
     cert_type = data['cert_type']
 
-    if cert_type == CERT_TYPE_CA:
+    if cert_type == CERT_TYPE_CA and not args.insecure:
         s.verify = True
 
     # get the cert update form iframe and its token
